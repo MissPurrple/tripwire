@@ -13,6 +13,9 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import quote, unquote, urljoin, urlparse
 
+import time
+from urllib.robotparser import RobotFileParser
+
 import requests
 
 # Wikipedia and the Internet Archive ask tools to identify themselves.
@@ -22,6 +25,10 @@ TIMEOUT = 30
 
 class SourceError(Exception):
     """Something went wrong fetching a source (offline, blocked, not found...)."""
+
+
+class RobotsSaysNo(SourceError):
+    """The site's robots.txt asks tools not to read this page, so Tripwire doesn't."""
 
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # one download; anything bigger is refused, not read
@@ -58,6 +65,39 @@ def _looks_like_address(host):
         return False
 
 
+# ---------------------------------------------------------------------------
+# A polite pace: during the daily check, at most one request a second to each site
+# ---------------------------------------------------------------------------
+
+PACE_SECONDS = 1.0
+_pace = {"on": False, "last": {}}  # last: site's host name -> when Tripwire last asked it (time.monotonic())
+
+
+class polite_pace:
+    """While this is on (`with polite_pace(): ...`), every request waits until at least
+    PACE_SECONDS have passed since the last one to the same site. The check loop turns it on."""
+
+    def __enter__(self):
+        self.was_on = _pace["on"]
+        _pace["on"] = True
+        return self
+
+    def __exit__(self, *exc):
+        _pace["on"] = self.was_on
+        if not self.was_on:
+            _pace["last"].clear()
+
+
+def _wait_for_turn(url):
+    if not _pace["on"]:
+        return
+    host = (urlparse(url).hostname or "").lower()
+    wait = _pace["last"].get(host, -PACE_SECONDS) + PACE_SECONDS - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _pace["last"][host] = time.monotonic()
+
+
 def _get(url, **kwargs):
     """Fetch a link. Every hop of a redirect is checked with _check_public, and a download
     stops at MAX_DOWNLOAD_BYTES. With stream=True the caller reads (and limits) it itself."""
@@ -67,6 +107,7 @@ def _get(url, **kwargs):
     try:
         for _ in range(MAX_REDIRECTS + 1):
             _check_public(url)
+            _wait_for_turn(url)
             response = requests.get(url, headers=headers, allow_redirects=False, stream=True, **kwargs)
             location = response.headers.get("Location")
             if not (response.is_redirect and location):
@@ -244,6 +285,43 @@ class Wikipedia:
 # Ordinary web pages
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# robots.txt: a site's own list of pages it asks tools not to read
+# ---------------------------------------------------------------------------
+
+ROBOTS_AGENT = "Tripwire"          # the name Tripwire looks for in robots.txt (as well as "*")
+ROBOTS_CACHE_SECONDS = 24 * 3600   # each site's robots.txt is read at most once a day
+_robots_cache = {}                 # "https://example.org" -> (when it was read, its rules)
+
+
+def robots_allows(url):
+    """True if the site's robots.txt lets Tripwire read this page. Following the robots.txt
+    standard (RFC 9309): no robots.txt (or a 4xx answer) means everything is allowed; a site
+    that can't be reached, or answers with a server error, is tried again on the next check."""
+    _check_public(url)  # a private-network link is refused for that reason, before anything else
+    parts = urlparse(url)
+    site = f"{parts.scheme}://{parts.netloc}"
+    cached = _robots_cache.get(site)
+    if cached and time.time() - cached[0] < ROBOTS_CACHE_SECONDS:
+        rules = cached[1]
+    else:
+        try:
+            response = _get(site + "/robots.txt", timeout=15)
+        except SourceError as exc:
+            raise SourceError(f"Couldn't read {parts.netloc}'s robots.txt, so Tripwire didn't read the page. "
+                              "It will try again on the next check.") from exc
+        rules = RobotFileParser()
+        if response.status_code >= 500:
+            raise SourceError(f"{parts.netloc} is having trouble right now (error {response.status_code}). "
+                              "Tripwire will try again on the next check.")
+        if response.status_code >= 400:
+            rules.parse([])  # no robots.txt: nothing is asked
+        else:
+            rules.parse(response.content.decode("utf-8", errors="replace").splitlines())
+        _robots_cache[site] = (time.time(), rules)
+    return rules.can_fetch(ROBOTS_AGENT, url)
+
+
 def fetch_page(url, browser=None):
     """Download a web page. Returns {"status": "ok", "text": ..., "browser": bool} or
     {"status": "removed", "code": 404} when the page is gone.
@@ -251,6 +329,8 @@ def fetch_page(url, browser=None):
     browser: True = read it the way a browser does (this page fills in its words after it
     opens; see render.py), False = never, None = decide now: only if the plain download
     looks unfinished and a browser finds clearly more. "browser" in the result says which was used."""
+    if not robots_allows(url):
+        raise RobotsSaysNo(f"robots.txt on {urlparse(url).netloc} asks tools not to read this page.")
     response = _get(url)
     if response.status_code in (404, 410):
         return {"status": "removed", "code": response.status_code}

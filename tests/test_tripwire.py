@@ -2185,7 +2185,9 @@ class BookLinkTests(CheckerTests):
                                                                     content=OLD_BOOK.encode(), text=OLD_BOOK, url="https://books.example.org/old.txt"),
                      "https://books.example.org/new.txt": mock.Mock(status_code=200, headers={"Content-Type": "text/plain"},
                                                                     content=NEW_BOOK.encode(), text=NEW_BOOK, url="https://books.example.org/new.txt")}
-        with mock.patch.object(sources, "_get", lambda url, **kw: responses[url]), \
+        no_robots = mock.Mock(status_code=404, headers={}, content=b"")
+        sources._robots_cache.clear()
+        with mock.patch.object(sources, "_get", lambda url, **kw: responses.get(url, no_robots) if url.endswith("/robots.txt") else responses[url]), \
                 mock.patch("tripwire.books.fetch_book", side_effect=lambda url: (url.rsplit("/", 1)[1], responses[url].content)):
             page = client.post("/books", data={"title": "A book", "link_a": "https://books.example.org/old.txt",
                                                "link_b": "https://books.example.org/new.txt", "watch_links": "on"},
@@ -2210,10 +2212,105 @@ RULES_TODAY = ("The Playbook. Creators sell Artifacts. Each sale can unlock matc
 
 def fake_site(pages):
     """A pretend website: {url: html}."""
+    sources._robots_cache.clear()
+
     def get(url, **kwargs):
+        if url not in pages and url.endswith("/robots.txt"):
+            return mock.Mock(status_code=404, headers={}, content=b"", url=url)  # no robots.txt: nothing asked
         html = pages[url]
         return mock.Mock(status_code=200, headers={"Content-Type": "text/html"}, text=html, content=html.encode(), url=url)
     return get
+
+
+class RobotsTests(CheckerTests):
+    """A site's robots.txt is respected: pages it asks tools not to read are skipped, with the reason."""
+
+    ROBOTS = "User-agent: *\nDisallow: /private/\n"
+
+    def setUp(self):
+        super().setUp()
+        self.fetched = []
+        self.robots = {"https://site.example.org/robots.txt": mock.Mock(status_code=200, content=self.ROBOTS.encode()),
+                       # A section just for Tripwire: Tripwire follows that one instead of the general "*" one.
+                       "https://own.example.org/robots.txt": mock.Mock(status_code=200, content=(
+                           b"User-agent: *\nDisallow: /\n\nUser-agent: Tripwire\nDisallow: /no-tripwire/\n"))}
+        pages = fake_site({"https://site.example.org/open": "<p>Open page.</p>",
+                           "https://site.example.org/private/a": "<p>Private.</p>",
+                           "https://bare.example.org/page": "<p>No robots.txt here.</p>"})
+
+        def get(url, **kwargs):
+            self.fetched.append(url)
+            return self.robots[url] if url in self.robots else pages(url)
+        patcher = mock.patch.object(sources, "_get", get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        public = mock.patch.object(sources, "_check_public", lambda url: None)
+        public.start()
+        self.addCleanup(public.stop)
+
+    def test_allowed_and_disallowed_pages(self):
+        self.assertEqual(sources.fetch_page("https://site.example.org/open")["status"], "ok")
+        with self.assertRaises(sources.RobotsSaysNo) as caught:
+            sources.fetch_page("https://site.example.org/private/a")
+        self.assertEqual(str(caught.exception), "robots.txt on site.example.org asks tools not to read this page.")
+        self.assertNotIn("https://site.example.org/private/a", self.fetched)  # never even asked for
+        self.assertFalse(sources.robots_allows("https://own.example.org/no-tripwire/x"))  # rules just for Tripwire
+        self.assertTrue(sources.robots_allows("https://own.example.org/anything-else"))
+
+    def test_no_robots_txt_means_everything_is_allowed(self):
+        self.assertEqual(sources.fetch_page("https://bare.example.org/page")["status"], "ok")
+
+    def test_robots_txt_is_read_once_a_day(self):
+        sources.fetch_page("https://site.example.org/open")
+        sources.fetch_page("https://site.example.org/open")
+        self.assertEqual(self.fetched.count("https://site.example.org/robots.txt"), 1)
+        day_later = time.time() + sources.ROBOTS_CACHE_SECONDS + 1
+        with mock.patch.object(sources.time, "time", return_value=day_later):
+            sources.fetch_page("https://site.example.org/open")
+        self.assertEqual(self.fetched.count("https://site.example.org/robots.txt"), 2)
+
+    def test_a_site_in_trouble_is_tried_again_not_called_removed(self):
+        self.robots["https://site.example.org/robots.txt"] = mock.Mock(status_code=503, content=b"")
+        with self.assertRaises(sources.SourceError) as caught:
+            sources.fetch_page("https://site.example.org/open")
+        self.assertNotIsInstance(caught.exception, sources.RobotsSaysNo)
+        self.assertIn("will try again", str(caught.exception))
+
+    def test_the_daily_check_skips_a_disallowed_page_and_says_why(self):
+        watch = self.tw.add_watch(self.theme, "https://site.example.org/open")
+        self.robots["https://site.example.org/robots.txt"] = mock.Mock(status_code=200, content=b"User-agent: *\nDisallow: /\n")
+        sources._robots_cache.clear()
+        self.assertIsNone(self.tw.check_watch(watch))
+        status = self.tw.conn.execute("SELECT last_status FROM watches WHERE id = ?", (watch,)).fetchone()["last_status"]
+        self.assertIn("robots.txt on site.example.org asks tools not to read this page.", status)
+        self.assertEqual(self.tw.conn.execute("SELECT COUNT(*) AS n FROM entries").fetchone()["n"], 0)  # not a "removal"
+
+
+class PoliteTests(unittest.TestCase):
+    """During the daily check, Tripwire asks each site at most once a second."""
+
+    def test_one_request_a_second_to_each_site(self):
+        clock, slept = [100.0], []
+
+        def sleep(seconds):
+            slept.append(round(seconds, 2))
+            clock[0] += seconds
+        answer = mock.Mock(status_code=200, is_redirect=False, headers={}, iter_content=lambda size: [b"ok"])
+        with mock.patch.object(sources, "_check_public", lambda url: None), \
+                mock.patch.object(sources.requests, "get", return_value=answer), \
+                mock.patch.object(sources.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(sources.time, "sleep", sleep):
+            sources._get("https://a.example.org/1")
+            sources._get("https://a.example.org/2")  # outside the check loop: no waiting
+            self.assertEqual(slept, [])
+            with sources.polite_pace():
+                sources._get("https://a.example.org/1")
+                clock[0] += 0.25
+                sources._get("https://a.example.org/2")   # same site, a quarter second later: waits the rest
+                sources._get("https://b.example.org/1")   # another site: no wait
+                clock[0] += 5
+                sources._get("https://a.example.org/3")   # long enough ago: no wait
+        self.assertEqual(slept, [0.75])
 
 
 class BrowserReadingTests(CheckerTests):

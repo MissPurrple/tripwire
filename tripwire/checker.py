@@ -348,12 +348,13 @@ class Tripwire:
             query += " JOIN users u ON u.id = t.user_id WHERE u.guest = 0"
         query += " ORDER BY w.last_checked_at IS NOT NULL, w.last_checked_at, w.id"
         new_entries = []
-        for watch in self.conn.execute(query, params).fetchall():
-            if deadline and time.monotonic() > deadline:
-                break
-            entry_id = self.check_watch(watch)
-            if entry_id:
-                new_entries.append(entry_id)
+        with sources.polite_pace():  # at most one request a second to each site
+            for watch in self.conn.execute(query, params).fetchall():
+                if deadline and time.monotonic() > deadline:
+                    break
+                entry_id = self.check_watch(watch)
+                if entry_id:
+                    new_entries.append(entry_id)
         return new_entries
 
     def check_watch(self, watch):

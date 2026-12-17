@@ -62,9 +62,14 @@ window.Tripwire = window.Tripwire || {};
     return root.typed = new Promise(function (resolve) {   // root.typed: others can wait for the last letter
       if (T.calm()) { resolve(); return; }
       // Screen readers get the whole text at once, from a hidden copy, while the letters animate.
-      var copy = document.createElement("div");
+      // The copy keeps headings (so "Tripwire" is still the page's heading while it types) but
+      // nothing in it can take keyboard focus: the visible links stay the ones you tab to.
+      var copy = root.cloneNode(true);
       copy.className = "sr-only";
-      copy.textContent = root.innerText;
+      ["id", "data-typewriter", "data-typewriter-manual"].forEach(function (a) { copy.removeAttribute(a); });
+      copy.querySelectorAll("[id]").forEach(function (el) { el.removeAttribute("id"); });
+      copy.querySelectorAll("a, button, input, select, textarea, [tabindex]").forEach(function (el) { el.setAttribute("tabindex", "-1"); });
+      copy.querySelectorAll(".cursor, script, style").forEach(function (el) { el.remove(); });
       ["role", "aria-live"].forEach(function (a) { if (root.hasAttribute(a)) copy.setAttribute(a, root.getAttribute(a)); });
       root.parentNode.insertBefore(copy, root);
       root.setAttribute("aria-hidden", "true");

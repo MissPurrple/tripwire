@@ -408,6 +408,7 @@ body.is-loading .loading-bar { opacity: 1; animation: march .5s linear infinite;
 .boot .screen-line.soft { color: #eafff0; font-size: 1.08rem; line-height: 1.45; max-width: 46em; }
 .boot .screen-line.soft + .screen-line.soft { margin-top: 10px; }
 .screen-line.big { font-size: 2.2rem; }
+.screen h1.screen-line { line-height: inherit; letter-spacing: inherit; }  /* the home heading looks like the other screen lines */
 .screen-line.pending { visibility: hidden; }
 .screen-menu { list-style: none; padding: 0; margin: 0; }
 .screen-menu li { display: flex; align-items: baseline; gap: 6px; }

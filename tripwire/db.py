@@ -162,6 +162,14 @@ CREATE TABLE IF NOT EXISTS shelf_items (
     created_at       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ip_counts (
+    who    TEXT NOT NULL,                        -- a keyed scramble of a connection's address: never the address itself
+    kind   TEXT NOT NULL,                        -- 'guest' (a new guest visit) or 'add' (an upload, a link, a book)
+    hour   TEXT NOT NULL,                        -- e.g. 2026-12-17T14
+    n      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (who, kind, hour)
+);
+
 CREATE TABLE IF NOT EXISTS site_keys (
     name   TEXT PRIMARY KEY,                     -- e.g. 'stamp': the key that signs stamps of originality
     value  TEXT NOT NULL                         -- (only used on a laptop: online it comes from TRIPWIRE_SECRET)

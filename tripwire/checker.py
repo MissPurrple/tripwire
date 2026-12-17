@@ -188,6 +188,27 @@ class Tripwire:
         return self.conn.execute("SELECT COUNT(*) AS n FROM users WHERE guest = 1 AND created_at >= ?",
                                  (since,)).fetchone()["n"]
 
+    # -- per-connection counts (so one person with a loop can't fill the database) --
+
+    @staticmethod
+    def _hour(offset=0):
+        return time.strftime("%Y-%m-%dT%H", time.gmtime(time.time() + offset))
+
+    def count_this_hour(self, who, kind):
+        """How many times this connection did this kind of thing in the current hour."""
+        row = self.conn.execute("SELECT n FROM ip_counts WHERE who = ? AND kind = ? AND hour = ?",
+                                (who, kind, self._hour())).fetchone()
+        return row["n"] if row else 0
+
+    def add_to_count(self, who, kind):
+        self.conn.execute("""INSERT INTO ip_counts (who, kind, hour, n) VALUES (?, ?, ?, 1)
+                             ON CONFLICT (who, kind, hour) DO UPDATE SET n = ip_counts.n + 1""",
+                          (who, kind, self._hour()))
+
+    def delete_old_counts(self):
+        """Counts are only needed for the current hour; older ones are deleted."""
+        self.conn.execute("DELETE FROM ip_counts WHERE hour < ?", (self._hour(-3600),))
+
     def delete_user(self, user_id):
         """Delete an account and everything in it (the database removes their things with it;
         feedback stays, with no name attached)."""

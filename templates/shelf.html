@@ -78,7 +78,7 @@
     <label class="check"><input type="checkbox" name="compare" checked> <span>For Wikipedia: also compare it with Kiwix's offline copy, to see what changed since then</span></label>
     <button>Keep a copy</button>
   </form>
-  <p class="meta">A PDF at the link is kept whole (up to 15 MB). For a web page, its words are kept.</p>
+  <p class="meta">A PDF at the link is kept whole (up to {{ link_limit_mb }} MB). For a web page, its words are kept.</p>
       </div>
     </details>
     <details class="add-panel vault-box" id="lock">
@@ -148,7 +148,12 @@
   {% else %}
   <p class="empty">{{ 'Nothing found.' if search else 'Nothing here yet. Keep a file or a link above.' }}</p>
   {% endfor %}
-  <p class="meta">Using {{ ('%.1f MB'|format(used_mb)) if used_mb >= 1 else ('%d KB'|format((used_mb * 1024)|round(0, 'ceil'))) }} of your {{ limit_mb }} MB shelf.</p>
+  {% set used = ('%.1f MB'|format(used_mb)) if used_mb >= 1 else ('%d KB'|format((used_mb * 1024)|round(0, 'ceil'))) %}
+  {% if not g.user or is_guest %}
+  <p class="meta">Using {{ used }} of {{ guest_limit_mb }} MB, which is the guest shelf. <a href="{{ url_for('signup') }}">Make an account</a> for {{ limit_mb }} MB.</p>
+  {% else %}
+  <p class="meta">Using {{ used }} of {{ limit_mb }} MB. Files up to {{ upload_limit_mb }} MB. A PDF at a link can be up to {{ link_limit_mb }} MB.</p>
+  {% endif %}
 </section>
 
 <section id="public-copies">

@@ -152,6 +152,39 @@ def server_error(error):
 # Bots could otherwise make endless guest visits and fill the database. This counts guest
 # visits for the whole site (nobody is tracked); people with an account are never affected.
 GUESTS_PER_HOUR = int(os.environ.get("GUESTS_PER_HOUR", "300"))
+# The same idea for one connection, so one person with a loop can't fill the database on their own.
+# Generous on purpose: a school or community centre shares one connection between many people.
+GUESTS_PER_IP_PER_HOUR = int(os.environ.get("GUESTS_PER_IP_PER_HOUR", "10"))
+ADDS_PER_IP_PER_HOUR = int(os.environ.get("ADDS_PER_IP_PER_HOUR", "60"))
+
+
+def connection_id():
+    """A keyed scramble of the visitor's address. The address itself is never stored, and
+    without the site's secret the scramble can't be turned back into it."""
+    address = request.remote_addr or ""
+    if ON_VERCEL:  # Vercel sets these itself (a visitor can't fake them); remote_addr is Vercel's own
+        address = (request.headers.get("X-Real-IP") or
+                   request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or address)
+    return hmac.new(app.secret_key.encode() if isinstance(app.secret_key, str) else app.secret_key,
+                    address.encode(), "sha256").hexdigest()[:32]
+
+
+def counts_as_adding(view):
+    """For the places that add files, links or books: at most ADDS_PER_IP_PER_HOUR from one connection."""
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        if request.method == "POST":
+            who = connection_id()
+            if tw().count_this_hour(who, "add") >= ADDS_PER_IP_PER_HOUR:
+                message = ("A lot has been added from your connection in the last hour. "
+                           "Please wait a while, then try again.")
+                if request.accept_mimetypes.best == "application/json" or request.path == "/shelf/locked":
+                    return jsonify(error=message), 429
+                flash(message, "error")
+                return redirect(url_for("book_list") if request.path.startswith("/books") else url_for("shelf_page"))
+            tw().add_to_count(who, "add")
+        return view(*args, **kwargs)
+    return wrapped
 
 
 def saves_things(view):
@@ -163,6 +196,12 @@ def saves_things(view):
             if tw().guests_this_hour() >= GUESTS_PER_HOUR:
                 flash("Lots of visitors are trying Tripwire right now. Make an account (it's free) to carry on.", "error")
                 return redirect(url_for("signup"))
+            who = connection_id()
+            if tw().count_this_hour(who, "guest") >= GUESTS_PER_IP_PER_HOUR:
+                flash("Lots of new visits have come from your connection in the last hour. "
+                      "Make an account (it's free) to carry on, or try again later.", "error")
+                return redirect(url_for("signup"))
+            tw().add_to_count(who, "guest")
             session["user_id"] = tw().create_guest()
             g.user, g.guest = tw().user(session["user_id"]), True
         return view(*args, **kwargs)
@@ -674,6 +713,7 @@ def _edition(which):
 
 @app.route("/books", methods=["GET", "POST"])
 @saves_things
+@counts_as_adding
 def book_list():
     """Books & videos: compare two editions of a book, and check a video."""
     if request.method == "POST":
@@ -807,11 +847,13 @@ def shelf_page():
     return render_template("shelf.html", items=_shelf().items(uid(), search), search=search,
                            used_mb=_shelf().used_bytes(uid()) / 1048576,
                            limit_mb=shelf.MAX_SHELF_BYTES // 1048576, upload_limit_mb=UPLOAD_LIMIT_MB,
+                           guest_limit_mb=shelf.GUEST_SHELF_BYTES // 1048576, link_limit_mb=shelf.MAX_FILE_BYTES // 1048576,
                            copies=tw().copies(uid()))
 
 
 @app.post("/shelf/file")
 @saves_things
+@counts_as_adding
 def shelf_add_file():
     upload = request.files.get("file")
     read_text = request.form.get("read_text", "").strip()
@@ -830,6 +872,7 @@ def shelf_add_file():
 
 @app.post("/shelf/link")
 @saves_things
+@counts_as_adding
 def shelf_add_link():
     url = request.form.get("url", "").strip()
     check_id = None
@@ -951,6 +994,7 @@ def vault_reset():
 
 @app.post("/shelf/locked")
 @account_required("lock things in your own vault")
+@counts_as_adding
 def shelf_add_locked():
     upload = request.files.get("file")
     try:
@@ -1567,6 +1611,7 @@ def cron():
         finished += 1
     tw().delete_book_files(older_than_days=BOOK_FILE_DAYS)
     tw().delete_old_guests()
+    tw().delete_old_counts()
     # Summary emails: daily ones every day, weekly ones on Mondays, monthly ones on the 1st.
     emailed = 0
     if mailer.configured():

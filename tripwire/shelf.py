@@ -26,7 +26,7 @@ from . import books, db, sources, stamp as stamps
 
 MAX_FILE_BYTES = 15 * 1024 * 1024    # one original file kept from a link
 MAX_SHELF_BYTES = 60 * 1024 * 1024   # everything on one person's shelf
-GUEST_SHELF_BYTES = 10 * 1024 * 1024  # the same, for a visitor without an account (so bots can't fill the database)
+GUEST_SHELF_BYTES = 2 * 1024 * 1024   # the same, for a visitor without an account (so bots can't fill the database)
 MAX_TEXT_CHARS = 2_000_000           # the words of one item (a long book is about 1 million)
 LIST_COLUMNS = ["id", "user_id", "title", "note", "source_url", "file_name", "file_size", "text_from",
                 "watch_id", "before_check_id", "created_at", "locked", "sealed_title", "stamp"]

@@ -425,6 +425,51 @@ class WebAppTests(CheckerTests):
                                     follow_redirects=True).data.decode()
         self.assertIn("Without an account, a shelf holds up to", page)
 
+    def test_guest_shelf_holds_2_mb_and_says_so(self):
+        from tripwire import shelf
+        self.assertEqual(shelf.GUEST_SHELF_BYTES, 2 * 1024 * 1024)
+        page = self.client.get("/shelf").data.decode()
+        self.assertIn("of 2 MB, which is the guest shelf.", page)
+        self.assertIn("for 60 MB.", page)
+        self.log_in()
+        page = self.client.get("/shelf").data.decode()
+        self.assertIn("of 60 MB. Files up to 4.4 MB. A PDF at a link can be up to 15 MB.", page)
+
+    def test_one_connection_cant_start_endless_guest_visits(self):
+        import app as webapp
+        with mock.patch.object(webapp, "GUESTS_PER_IP_PER_HOUR", 2):
+            for _ in range(2):
+                webapp.app.test_client().post("/themes", data={"name": "A theme"})
+            response = self.client.post("/themes", data={"name": "One too many"}, follow_redirects=True)
+            self.assertIn("from your connection in the last hour", response.data.decode())
+            # Another connection is still welcome.
+            webapp.app.test_client().post("/themes", data={"name": "Elsewhere"},
+                                          environ_base={"REMOTE_ADDR": "203.0.113.9"})
+        self.assertEqual(self.tw.conn.execute("SELECT COUNT(*) AS n FROM users WHERE guest = 1").fetchone()["n"], 3)
+        # The address itself is never stored.
+        stored = " ".join(row["who"] for row in self.tw.conn.execute("SELECT who FROM ip_counts").fetchall())
+        self.assertNotIn("127.0.0.1", stored)
+        self.assertNotIn("203.0.113.9", stored)
+
+    def test_one_connection_can_only_add_so_much_an_hour(self):
+        import app as webapp
+        self.log_in()
+        with mock.patch.object(webapp, "ADDS_PER_IP_PER_HOUR", 2):
+            for n in range(2):
+                self.client.post("/shelf/file", data={"title": f"Note {n}", "file_name": "n.txt", "read_text": "words"})
+            page = self.client.post("/shelf/file", data={"title": "Third", "file_name": "n.txt", "read_text": "words"},
+                                    follow_redirects=True).data.decode()
+        self.assertIn("A lot has been added from your connection in the last hour.", page)
+        self.assertEqual(self.tw.conn.execute("SELECT COUNT(*) AS n FROM shelf_items").fetchone()["n"], 2)
+
+    def test_old_connection_counts_are_deleted(self):
+        self.tw.add_to_count("someone", "add")
+        self.tw.conn.execute("INSERT INTO ip_counts (who, kind, hour, n) VALUES ('someone', 'add', '2020-01-01T00', 5)")
+        self.tw.delete_old_counts()
+        rows = self.tw.conn.execute("SELECT hour FROM ip_counts").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.tw.count_this_hour("someone", "add"), 1)
+
     def test_private_network_links_are_refused(self):
         self.log_in()
         for link in ["http://127.0.0.1:5000/admin", "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"]:
@@ -1749,11 +1794,11 @@ class ShelfTests(CheckerTests):
             self.assertIn(panel, page)
         self.assertIn('<details class="add-panel" id="keep-file" open>', page)  # empty shelf: ready to keep a file
         self.assertIn('class="take-bar"', page)
-        self.assertIn("Using 0 KB of your", page)  # not "0.0 MB"
+        self.assertIn("Using 0 KB of 60 MB.", page)  # not "0.0 MB"
         self.upload("a.txt", b"Words to keep. " * 100)
         page = self.client.get("/shelf").data.decode()
         self.assertIn('<details class="add-panel" id="keep-file" >', page)  # folded away once there's something to see
-        self.assertIn("Using 3 KB of your", page)  # the file and its words
+        self.assertIn("Using 3 KB of 60 MB.", page)  # the file and its words
 
     def test_keep_a_file_search_and_open_it(self):
         words = "Government Gazette of Lesotho. Notice 12: the village of Ha Mohale is renamed. " * 3

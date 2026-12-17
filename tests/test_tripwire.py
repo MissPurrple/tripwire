@@ -1135,7 +1135,7 @@ class VideoSourceTests(unittest.TestCase):
         self.assertFalse(st["available"])
 
     def test_busy_site_is_not_a_change(self):
-        with self.assertRaises(sources.SourceError):
+        with self.assertRaises(sources.SourceError), mock.patch.object(sources.time, "sleep"):  # no real waiting
             self.status(oembed_status=429)
 
     def test_tiktok(self):
@@ -2311,6 +2311,42 @@ class PoliteTests(unittest.TestCase):
                 clock[0] += 5
                 sources._get("https://a.example.org/3")   # long enough ago: no wait
         self.assertEqual(slept, [0.75])
+
+
+class SlowDownTests(unittest.TestCase):
+    """A 429 ("slow down") is asked again after 2 seconds, then 8, then Tripwire gives up clearly."""
+
+    def answers(self, *codes):
+        replies = [mock.Mock(status_code=code, headers={}, url="https://web.archive.org/web/1/x") for code in codes]
+        self.asked = []
+
+        def get(url, **kwargs):
+            self.asked.append(url)
+            return replies[len(self.asked) - 1]
+        return get
+
+    def test_asks_again_after_2_then_8_seconds(self):
+        with mock.patch.object(sources, "_get", self.answers(429, 429, 200)), \
+                mock.patch.object(sources.time, "sleep") as sleep:
+            self.assertEqual(sources.archive_save("https://example.org"), "https://web.archive.org/web/1/x")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 8])
+        self.assertEqual(len(self.asked), 3)
+
+    def test_gives_up_after_three_tries_with_a_clear_message(self):
+        with mock.patch.object(sources, "_get", self.answers(429, 429, 429)), \
+                mock.patch.object(sources.time, "sleep"):
+            with self.assertRaises(sources.SourceError) as caught:
+                sources.video_status("https://www.youtube.com/watch?v=abcdefghijk")
+        self.assertEqual(str(caught.exception), "YouTube is asking Tripwire to slow down. Trying again shortly.")
+        self.assertEqual(len(self.asked), 3)
+
+    def test_gone_is_never_asked_again(self):
+        with mock.patch.object(sources, "_get", self.answers(404)), \
+                mock.patch.object(sources.time, "sleep") as sleep:
+            state = sources.video_status("https://www.tiktok.com/@someone/video/1234567890")
+        self.assertFalse(state["available"])
+        self.assertEqual(len(self.asked), 1)
+        sleep.assert_not_called()
 
 
 class BrowserReadingTests(CheckerTests):

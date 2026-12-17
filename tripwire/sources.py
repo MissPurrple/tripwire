@@ -127,6 +127,25 @@ def _get(url, **kwargs):
         raise SourceError(f"Couldn't reach {urlparse(url).netloc}. Check the link, or try again later.") from exc
 
 
+SLOW_DOWN_WAITS = (2, 8)  # seconds to wait before asking again, when a site says "too many requests" (429)
+
+
+def _get_patiently(site, url, **kwargs):
+    """Like _get, but when the site answers 429 ("slow down"), wait 2 seconds and ask again,
+    then 8 seconds and ask once more, then give up with a clear message. Nothing else is
+    ever retried: a 404 means the thing is gone, and asking again won't change that."""
+    response = _get(url, **kwargs)
+    for wait in SLOW_DOWN_WAITS:
+        if response.status_code != 429:
+            return response
+        response.close()
+        time.sleep(wait)
+        response = _get(url, **kwargs)
+    if response.status_code == 429:
+        raise SourceError(f"{site} is asking Tripwire to slow down. Trying again shortly.")
+    return response
+
+
 def _read_limited(response):
     too_big = SourceError(f"That's too big for Tripwire to fetch (over {MAX_DOWNLOAD_BYTES // 1048576} MB).")
     length = response.headers.get("Content-Length", "")
@@ -389,7 +408,7 @@ def pdf_text(data):
 def archive_save(url, timeout=120):
     """Ask the Internet Archive to save a copy of `url` right now.
     Returns the link to the saved copy. This can take up to a minute."""
-    response = _get("https://web.archive.org/save/" + url, timeout=timeout)
+    response = _get_patiently("The Internet Archive", "https://web.archive.org/save/" + url, timeout=timeout)
     if response.status_code >= 400:
         raise SourceError(f"The Internet Archive couldn't save the page (error {response.status_code})")
     location = response.headers.get("Content-Location")
@@ -451,8 +470,8 @@ def _video_state(platform, url):
 
 def _youtube_status(video_id):
     state = _video_state("YouTube", f"https://www.youtube.com/watch?v={video_id}")
-    response = _get("https://www.youtube.com/oembed", params={"url": state["url"], "format": "json"})
-    if response.status_code == 429 or response.status_code >= 500:
+    response = _get_patiently("YouTube", "https://www.youtube.com/oembed", params={"url": state["url"], "format": "json"})
+    if response.status_code >= 500:
         raise SourceError("YouTube is busy right now. Tripwire will try again on the next check.")
     blocked = False
     if response.status_code == 200:
@@ -520,8 +539,8 @@ def _embedded_json(html, name):
 
 
 def _tiktok_status(url):
-    response = _get("https://www.tiktok.com/oembed", params={"url": url})
-    if response.status_code == 429 or response.status_code >= 500:
+    response = _get_patiently("TikTok", "https://www.tiktok.com/oembed", params={"url": url})
+    if response.status_code >= 500:
         raise SourceError("TikTok is busy right now. Tripwire will try again on the next check.")
     state = _video_state("TikTok", url)
     if response.status_code == 200:
